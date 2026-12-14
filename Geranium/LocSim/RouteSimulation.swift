@@ -25,15 +25,6 @@ enum RouteTransportMode: String, Codable, CaseIterable, Identifiable {
             return .walking
         }
     }
-
-    fileprivate var fallbackSpeed: CLLocationSpeed {
-        switch self {
-        case .driving:
-            return 13.9
-        case .walking:
-            return 1.35
-        }
-    }
 }
 
 struct RouteWaypoint: Equatable {
@@ -52,120 +43,117 @@ struct RouteWaypoint: Equatable {
     }
 }
 
-/// A calculated MapKit route plus a compact, in-memory representation of its sampled path.
-/// The sampled coordinates are intentionally not Codable so a full route cannot accidentally
-/// be written to UserDefaults. Only ActiveRouteSession metadata is persisted.
-struct RouteSimulationPlan: Identifiable {
-    let id: UUID
-    let name: String
-    let start: RouteWaypoint
-    let destination: RouteWaypoint
-    let transportMode: RouteTransportMode
+struct RouteLeg {
     let polyline: MKPolyline
     let distance: CLLocationDistance
     let expectedTravelTime: TimeInterval
+}
 
-    private let sampledDisplayCoordinates: [CLLocationCoordinate2D]
+struct RouteSimulationPlan: Identifiable {
+    let id = UUID()
+    let start: RouteWaypoint
+    let via: [RouteWaypoint]
+    let destination: RouteWaypoint
+    let transportMode: RouteTransportMode
+    let displayCoordinates: [CLLocationCoordinate2D]
+    let viaCoordinates: [CLLocationCoordinate2D]
+    let distance: CLLocationDistance
+    let expectedTravelTime: TimeInterval
 
-    var sampledLocationCount: Int { sampledDisplayCoordinates.count }
-    var simulationStartDisplayCoordinate: CLLocationCoordinate2D {
-        sampledDisplayCoordinates.first ?? start.coordinate
-    }
-    var simulationDestinationDisplayCoordinate: CLLocationCoordinate2D {
-        sampledDisplayCoordinates.last ?? destination.coordinate
-    }
+    private let paths: [RoutePath]
+    private let legEndFractions: [Double]
+    private static let maximumLocationCount = 3_600
 
-    /// Original MapKit route vertices for drawing the route without rendering every playback sample.
-    var displayCoordinates: [CLLocationCoordinate2D] {
-        guard polyline.pointCount > 0 else { return [] }
-        var coordinates = [CLLocationCoordinate2D](
-            repeating: kCLLocationCoordinate2DInvalid,
-            count: polyline.pointCount
-        )
-        polyline.getCoordinates(
-            &coordinates,
-            range: NSRange(location: 0, length: polyline.pointCount)
-        )
-        return coordinates
-    }
-
-    fileprivate init(
-        route: MKRoute,
+    init(
         start: RouteWaypoint,
+        via: [RouteWaypoint],
         destination: RouteWaypoint,
-        transportMode: RouteTransportMode
+        transportMode: RouteTransportMode,
+        legs: [RouteLeg]
     ) throws {
-        let polylineDistance = RoutePathSampler.length(of: route.polyline)
-        let usableDistance = route.distance > 0 ? route.distance : polylineDistance
-        guard usableDistance.isFinite,
-            polylineDistance.isFinite,
-            usableDistance > 0,
-            polylineDistance > 0
-        else {
-            throw RouteSimulationError.routeTooShort
+        guard legs.count == via.count + 1 else { throw RouteSimulationError.routeNotFound }
+        guard legs.count < Self.maximumLocationCount else { throw RouteSimulationError.tooManyLegs }
+
+        var paths: [RoutePath] = []
+        var coordinates: [CLLocationCoordinate2D] = []
+        var junctions: [CLLocationCoordinate2D] = []
+        var totalDistance: CLLocationDistance = 0
+        var cumulativeETAs: [TimeInterval] = []
+
+        for (index, leg) in legs.enumerated() {
+            do {
+                let path = try RoutePath(leg: leg, previousEnd: paths.last?.points.last)
+                paths.append(path)
+                totalDistance += leg.distance > 0 ? leg.distance : path.length
+                cumulativeETAs.append((cumulativeETAs.last ?? 0) + leg.expectedTravelTime)
+                // 两段共用前一段的终点，路线上和模拟队列里都只保留一次。
+                if let junction = coordinates.last {
+                    junctions.append(junction)
+                }
+                coordinates.append(contentsOf: path.points.dropFirst(index == 0 ? 0 : 1).map(\.coordinate))
+            } catch {
+                throw RouteSimulationError.legFailed(index + 1, error.localizedDescription)
+            }
         }
 
-        let fallbackDuration = usableDistance / transportMode.fallbackSpeed
-        let usableTravelTime = route.expectedTravelTime > 0
-            ? route.expectedTravelTime
-            : fallbackDuration
-
-        guard usableTravelTime.isFinite, usableTravelTime > 0 else {
-            throw RouteSimulationError.invalidTravelTime
-        }
-
-        self.id = UUID()
-        self.name = route.name.isEmpty
-            ? "\(start.name.isEmpty ? "起点" : start.name) → \(destination.name.isEmpty ? "终点" : destination.name)"
-            : route.name
+        let totalTime = cumulativeETAs[legs.count - 1]
+        self.legEndFractions = cumulativeETAs.map { $0 / totalTime }
         self.start = start
+        self.via = via
         self.destination = destination
         self.transportMode = transportMode
-        self.polyline = route.polyline
-        self.distance = usableDistance
-        self.expectedTravelTime = max(1, usableTravelTime)
-        self.sampledDisplayCoordinates = try RoutePathSampler.sample(
-            polyline: route.polyline,
-            travelTime: max(1, usableTravelTime)
-        )
+        self.displayCoordinates = coordinates
+        self.viaCoordinates = junctions
+        self.paths = paths
+        self.distance = totalDistance
+        self.expectedTravelTime = totalTime
     }
 
-    /// Produces timestamped WGS-84 locations immediately before playback begins.
-    /// MapKit coordinates shown in mainland China are converted from GCJ-02 first.
-    func makeSimulationLocations(startingAt startDate: Date = Date()) throws -> [CLLocation] {
-        guard sampledDisplayCoordinates.count >= 2 else {
-            throw RouteSimulationError.insufficientSamples
-        }
+    // 每段至少有一个间隔，其余按累计预计耗时分配。会话复用相同下标读取实际到达时间。
+    fileprivate func endStep(forLeg index: Int, totalSteps: Int) -> Int {
+        let extraSteps = Double(totalSteps - paths.count) * legEndFractions[index]
+        return index + 1 + Int(extraSteps.rounded())
+    }
 
-        let wgsCoordinates = sampledDisplayCoordinates.map(CoordTransform.gcj02ToWgs84)
-        let interval = expectedTravelTime / Double(wgsCoordinates.count - 1)
-        guard interval.isFinite, interval > 0 else {
-            throw RouteSimulationError.invalidTravelTime
+    func makeSimulationLocations(
+        startingAt startDate: Date,
+        duration: TimeInterval
+    ) throws -> [CLLocation] {
+        guard duration.isFinite, duration > 0 else { throw RouteSimulationError.invalidTravelTime }
+
+        let steps = max(paths.count, Int(min(Double(Self.maximumLocationCount - 1), ceil(duration / 2))))
+        var samples: [(coordinate: CLLocationCoordinate2D, timestamp: Date)] = []
+        samples.reserveCapacity(steps + 1)
+        samples.append((CoordTransform.gcj02ToWgs84(displayCoordinates[0]), startDate))
+
+        var previousEnd: TimeInterval = 0
+        for (index, path) in paths.enumerated() {
+            let endTime = duration * legEndFractions[index]
+            let stepCount = endStep(forLeg: index, totalSteps: steps) - (samples.count - 1)
+            var segment = 1
+            for step in 1...stepCount {
+                let progress = Double(step) / Double(stepCount)
+                let point = path.coordinate(at: progress, segment: &segment)
+                let offset = step == stepCount ? endTime : previousEnd + (endTime - previousEnd) * progress
+                samples.append((CoordTransform.gcj02ToWgs84(point), startDate.addingTimeInterval(offset)))
+            }
+            previousEnd = endTime
         }
 
         var locations: [CLLocation] = []
-        locations.reserveCapacity(wgsCoordinates.count)
-
-        var lastCourse: CLLocationDirection = 0
-
-        for index in wgsCoordinates.indices {
-            let coordinate = wgsCoordinates[index]
-            let timestamp = startDate.addingTimeInterval(Double(index) * interval)
-
-            let course: CLLocationDirection
-            let speed: CLLocationSpeed
-            if index < wgsCoordinates.count - 1 {
-                let nextCoordinate = wgsCoordinates[index + 1]
-                let currentLocation = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-                let nextLocation = CLLocation(latitude: nextCoordinate.latitude, longitude: nextCoordinate.longitude)
-                speed = max(0, nextLocation.distance(from: currentLocation) / interval)
-                course = RoutePathSampler.bearing(from: coordinate, to: nextCoordinate)
-                lastCourse = course
-            } else {
-                course = lastCourse
-                // Repeat behavior 1 keeps publishing this final entry after arrival. Its speed
-                // must be zero or clients would report motion while the coordinate is stationary.
-                speed = 0
+        locations.reserveCapacity(samples.count)
+        var course: CLLocationDirection = 0
+        for index in samples.indices {
+            let (coordinate, timestamp) = samples[index]
+            var speed: CLLocationSpeed = 0
+            if index < samples.count - 1 {
+                let next = samples[index + 1]
+                let interval = next.timestamp.timeIntervalSince(timestamp)
+                guard interval > 0 else { throw RouteSimulationError.invalidTravelTime }
+                let here = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                let there = CLLocation(latitude: next.coordinate.latitude, longitude: next.coordinate.longitude)
+                speed = here.distance(from: there) / interval
+                course = RoutePath.bearing(from: coordinate, to: next.coordinate)
             }
 
             locations.append(
@@ -180,66 +168,65 @@ struct RouteSimulationPlan: Identifiable {
                 )
             )
         }
-
         return locations
     }
 }
 
 enum RouteSimulationPlanner {
-    /// Calculates the recommended route. Retain the returned MKDirections when cancellation is
-    /// needed; the completion also captures it until the request has finished.
-    @discardableResult
+    @MainActor
     static func calculateRoute(
         from start: RouteWaypoint,
+        via: [RouteWaypoint],
         to destination: RouteWaypoint,
-        mode: RouteTransportMode,
-        completion: @escaping (Result<RouteSimulationPlan, RouteSimulationError>) -> Void
-    ) -> MKDirections? {
-        guard CLLocationCoordinate2DIsValid(start.coordinate) else {
-            completion(.failure(.invalidStartCoordinate))
-            return nil
-        }
-        guard CLLocationCoordinate2DIsValid(destination.coordinate) else {
-            completion(.failure(.invalidDestinationCoordinate))
-            return nil
-        }
-
-        let request = MKDirections.Request()
-        request.source = mapItem(for: start)
-        request.destination = mapItem(for: destination)
-        request.transportType = mode.mapKitTransportType
-        request.requestsAlternateRoutes = false
-        request.departureDate = Date()
-
-        let directions = MKDirections(request: request)
-        directions.calculate { [directions] response, error in
-            _ = directions
-            if let error = error {
-                completion(.failure(.routeCalculationFailed(error.localizedDescription)))
-                return
-            }
-
-            guard let route = response?.routes.first else {
-                completion(.failure(.routeNotFound))
-                return
-            }
-
+        mode: RouteTransportMode
+    ) async throws -> RouteSimulationPlan {
+        let stops = [start] + via + [destination]
+        var legs: [RouteLeg] = []
+        var departure = Date()
+        for index in 1..<stops.count {
+            try Task.checkCancellation()
+            let from = stops[index - 1]
+            let to = stops[index]
             do {
-                let plan = try RouteSimulationPlan(
-                    route: route,
-                    start: start,
-                    destination: destination,
-                    transportMode: mode
-                )
-                completion(.success(plan))
-            } catch let routeError as RouteSimulationError {
-                completion(.failure(routeError))
+                guard CLLocationCoordinate2DIsValid(from.coordinate),
+                      CLLocationCoordinate2DIsValid(to.coordinate) else {
+                    throw RouteSimulationError.invalidCoordinate
+                }
+                guard from.coordinate.latitude != to.coordinate.latitude
+                        || from.coordinate.longitude != to.coordinate.longitude else {
+                    throw RouteSimulationError.routeTooShort
+                }
+                let request = MKDirections.Request()
+                request.source = mapItem(for: from)
+                request.destination = mapItem(for: to)
+                request.transportType = mode.mapKitTransportType
+                request.departureDate = departure
+                let directions = MKDirections(request: request)
+                let response = try await withTaskCancellationHandler {
+                    try Task.checkCancellation()
+                    return try await directions.calculate()
+                } onCancel: {
+                    Task { @MainActor in directions.cancel() }
+                }
+                try Task.checkCancellation()
+                guard let route = response.routes.first else {
+                    throw RouteSimulationError.routeNotFound
+                }
+                legs.append(RouteLeg(
+                    polyline: route.polyline,
+                    distance: route.distance,
+                    expectedTravelTime: route.expectedTravelTime
+                ))
+                departure.addTimeInterval(route.expectedTravelTime)
             } catch {
-                completion(.failure(.routeCalculationFailed(error.localizedDescription)))
+                try Task.checkCancellation()
+                throw RouteSimulationError.legFailed(index, error.localizedDescription)
             }
         }
-
-        return directions
+        try Task.checkCancellation()
+        return try RouteSimulationPlan(
+            start: start, via: via, destination: destination, transportMode: mode, legs: legs
+        )
     }
 
     private static func mapItem(for waypoint: RouteWaypoint) -> MKMapItem {
@@ -252,107 +239,82 @@ enum RouteSimulationPlanner {
 }
 
 enum RouteSimulationError: LocalizedError, Equatable {
-    case invalidStartCoordinate
-    case invalidDestinationCoordinate
+    case invalidCoordinate
     case routeNotFound
     case routeTooShort
     case invalidTravelTime
+    case tooManyLegs
     case insufficientSamples
-    case routeCalculationFailed(String)
+    case legFailed(Int, String)
     case sessionPersistenceFailed
 
     var errorDescription: String? {
         switch self {
-        case .invalidStartCoordinate:
-            return "起点坐标无效。"
-        case .invalidDestinationCoordinate:
-            return "终点坐标无效。"
+        case .invalidCoordinate:
+            return "地点坐标无效。"
         case .routeNotFound:
-            return "没有找到可用路线，请调整起点、终点或出行方式。"
+            return "没有找到可用路线，请调整地点或出行方式。"
         case .routeTooShort:
-            return "路线距离太短，无法生成连续轨迹。"
+            return "相邻地点太近，请重新选择。"
         case .invalidTravelTime:
-            return "路线预计时间无效。"
+            return "路线耗时无效。"
+        case .tooManyLegs:
+            return "途经点数量超出轨迹容量，请减少途经点。"
         case .insufficientSamples:
             return "路线采样点不足，无法开始模拟。"
-        case .routeCalculationFailed(let message):
-            return "路线计算失败：\(message)"
+        case .legFailed(let number, let reason):
+            return "第 \(number) 段规划失败，\(reason)"
         case .sessionPersistenceFailed:
             return "无法保存本次轨迹模拟状态。"
         }
     }
 }
 
-private enum RoutePathSampler {
-    /// Keep normal routes close to a two-second cadence, while limiting exceptionally long
-    /// journeys to a safe queue size for locationd.
-    private static let preferredInterval: TimeInterval = 2
-    private static let maximumLocationCount = 3_600
+private struct RoutePath {
+    let points: [MKMapPoint]
+    let length: CLLocationDistance
+    private let distances: [CLLocationDistance]
 
-    static func length(of polyline: MKPolyline) -> CLLocationDistance {
-        guard polyline.pointCount >= 2 else { return 0 }
-        let points = polyline.points()
-        var total: CLLocationDistance = 0
-        for index in 1..<polyline.pointCount {
-            total += points[index - 1].distance(to: points[index])
+    init(leg: RouteLeg, previousEnd: MKMapPoint?) throws {
+        guard leg.polyline.pointCount >= 2 else { throw RouteSimulationError.routeTooShort }
+        guard leg.expectedTravelTime.isFinite, leg.expectedTravelTime > 0 else {
+            throw RouteSimulationError.invalidTravelTime
         }
-        return total
+
+        // 同一地点在相邻两次规划中可能吸附到不同车道，把两处之间的距离算进后一段。
+        let source = leg.polyline.points()
+        var points = [previousEnd ?? source[0]]
+        var distances: [CLLocationDistance] = [0]
+        var total: CLLocationDistance = 0
+        for index in 0..<leg.polyline.pointCount {
+            let point = source[index]
+            let distance = points[points.count - 1].distance(to: point)
+            if distance == 0 { continue }
+            total += distance
+            points.append(point)
+            distances.append(total)
+        }
+        guard total.isFinite, total > 0 else { throw RouteSimulationError.routeTooShort }
+
+        self.points = points
+        self.distances = distances
+        self.length = total
     }
 
-    static func sample(
-        polyline: MKPolyline,
-        travelTime: TimeInterval
-    ) throws -> [CLLocationCoordinate2D] {
-        guard polyline.pointCount >= 2 else {
-            throw RouteSimulationError.routeTooShort
+    func coordinate(at progress: Double, segment: inout Int) -> CLLocationCoordinate2D {
+        if progress == 1 { return points[points.count - 1].coordinate }
+        let target = progress * length
+        while segment < points.count - 1 && distances[segment] < target {
+            segment += 1
         }
-
-        let sourcePoints = polyline.points()
-        var cumulativeDistances = [CLLocationDistance](repeating: 0, count: polyline.pointCount)
-        for index in 1..<polyline.pointCount {
-            cumulativeDistances[index] = cumulativeDistances[index - 1]
-                + sourcePoints[index - 1].distance(to: sourcePoints[index])
-        }
-
-        guard let totalDistance = cumulativeDistances.last, totalDistance > 0 else {
-            throw RouteSimulationError.routeTooShort
-        }
-
-        let uncappedStepCount = max(1, Int(ceil(travelTime / preferredInterval)))
-        let stepCount = min(uncappedStepCount, maximumLocationCount - 1)
-
-        var result: [CLLocationCoordinate2D] = []
-        result.reserveCapacity(stepCount + 1)
-        var segmentIndex = 1
-
-        for step in 0...stepCount {
-            let progress = Double(step) / Double(stepCount)
-            let targetDistance = totalDistance * progress
-
-            while segmentIndex < cumulativeDistances.count - 1
-                && cumulativeDistances[segmentIndex] < targetDistance
-            {
-                segmentIndex += 1
-            }
-
-            let previousIndex = max(0, segmentIndex - 1)
-            let segmentStartDistance = cumulativeDistances[previousIndex]
-            let segmentEndDistance = cumulativeDistances[segmentIndex]
-            let segmentDistance = segmentEndDistance - segmentStartDistance
-            let fraction = segmentDistance > 0
-                ? (targetDistance - segmentStartDistance) / segmentDistance
-                : 0
-
-            let first = sourcePoints[previousIndex]
-            let second = sourcePoints[segmentIndex]
-            let interpolated = MKMapPoint(
-                x: first.x + (second.x - first.x) * fraction,
-                y: first.y + (second.y - first.y) * fraction
-            )
-            result.append(interpolated.coordinate)
-        }
-
-        return result
+        let base = distances[segment - 1]
+        let fraction = (target - base) / (distances[segment] - base)
+        let first = points[segment - 1]
+        let second = points[segment]
+        return MKMapPoint(
+            x: first.x + (second.x - first.x) * fraction,
+            y: first.y + (second.y - first.y) * fraction
+        ).coordinate
     }
 
     static func bearing(
@@ -367,5 +329,123 @@ private enum RoutePathSampler {
         let x = cos(startLatitude) * sin(destinationLatitude)
             - sin(startLatitude) * cos(destinationLatitude) * cos(longitudeDelta)
         return (atan2(y, x) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+    }
+}
+
+struct SimulatedCoordinate: Codable, Equatable, Hashable {
+    let latitude: Double
+    let longitude: Double
+
+    init(latitude: Double, longitude: Double) {
+        self.latitude = latitude
+        self.longitude = longitude
+    }
+
+    init(_ coordinate: CLLocationCoordinate2D) {
+        self.init(latitude: coordinate.latitude, longitude: coordinate.longitude)
+    }
+
+    var coreLocationCoordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+struct ActiveRouteSession: Codable, Equatable, Identifiable {
+    let id: UUID
+    let startName: String
+    let destinationName: String
+    let startDisplayCoordinate: SimulatedCoordinate
+    let destinationDisplayCoordinate: SimulatedCoordinate
+    let routeDisplayCoordinates: [SimulatedCoordinate]
+    let transportMode: RouteTransportMode
+    let startedAt: Date
+    let expectedArrivalAt: Date
+    let distance: CLLocationDistance
+    let expectedTravelTime: TimeInterval
+
+    struct ViaPoint: Codable, Equatable {
+        let name: String
+        let displayCoordinate: SimulatedCoordinate
+        let offset: TimeInterval
+    }
+
+    struct Sample: Codable, Equatable {
+        let offset: TimeInterval
+        let coordinate: SimulatedCoordinate
+    }
+
+    // 上一版会话只有展示折线，没有途经点和带时间的定位点。
+    let viaPoints: [ViaPoint]?
+    let samples: [Sample]?
+    let customDuration: TimeInterval?
+
+    init(route: RouteSimulationPlan, locations: [CLLocation], customDuration: TimeInterval?) throws {
+        guard locations.count >= route.via.count + 2,
+              let first = locations.first, let last = locations.last else {
+            throw RouteSimulationError.insufficientSamples
+        }
+        id = route.id
+        startName = route.start.name
+        destinationName = route.destination.name
+        startDisplayCoordinate = SimulatedCoordinate(route.start.coordinate)
+        destinationDisplayCoordinate = SimulatedCoordinate(route.destination.coordinate)
+        routeDisplayCoordinates = Self.downsampledDisplayCoordinates(
+            route.displayCoordinates
+        ).map(SimulatedCoordinate.init)
+        viaPoints = route.via.indices.map { index in
+            let endStep = route.endStep(forLeg: index, totalSteps: locations.count - 1)
+            return ViaPoint(
+                name: route.via[index].name,
+                displayCoordinate: SimulatedCoordinate(route.viaCoordinates[index]),
+                offset: locations[endStep].timestamp.timeIntervalSince(first.timestamp)
+            )
+        }
+        samples = locations.map {
+            Sample(
+                offset: $0.timestamp.timeIntervalSince(first.timestamp),
+                coordinate: SimulatedCoordinate($0.coordinate)
+            )
+        }
+        transportMode = route.transportMode
+        startedAt = first.timestamp
+        expectedArrivalAt = last.timestamp
+        distance = route.distance
+        expectedTravelTime = last.timestamp.timeIntervalSince(first.timestamp)
+        self.customDuration = customDuration
+    }
+
+    // 定点接管时使用截止此刻已排到的最后一个点，避免按折线顶点数量估算路程。
+    func coordinate(at date: Date) -> SimulatedCoordinate? {
+        guard let samples else { return nil }
+        let elapsed = date.timeIntervalSince(startedAt)
+        return (samples.last { $0.offset <= elapsed } ?? samples.first)?.coordinate
+    }
+
+    func remainingViaPoints(at date: Date) -> [ViaPoint] {
+        let elapsed = date.timeIntervalSince(startedAt)
+        return (viaPoints ?? []).filter { $0.offset > elapsed }
+    }
+
+    // 只缩减恢复预览用的折线，实际定位点保留原始时间和精度。
+    private static func downsampledDisplayCoordinates(
+        _ coordinates: [CLLocationCoordinate2D],
+        maximumCount: Int = 600
+    ) -> [CLLocationCoordinate2D] {
+        guard coordinates.count > maximumCount, maximumCount >= 2 else {
+            return coordinates
+        }
+
+        let lastIndex = coordinates.count - 1
+        return (0..<maximumCount).map { outputIndex in
+            let progress = Double(outputIndex) / Double(maximumCount - 1)
+            let sourceIndex = Int((Double(lastIndex) * progress).rounded())
+            return coordinates[min(lastIndex, sourceIndex)]
+        }
+    }
+
+    func progress(at date: Date) -> Double {
+        guard expectedTravelTime > 0 else { return 1 }
+        let elapsed = date.timeIntervalSince(startedAt)
+        return min(1, max(0, elapsed / expectedTravelTime))
     }
 }

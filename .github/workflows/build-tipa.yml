@@ -28,6 +28,63 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: 验证途经点和自定义耗时
+        shell: bash
+        run: |
+          awk '1' Geranium/LocSim/CoordTransform.swift Geranium/LocSim/RouteSimulation.swift - <<'SWIFT' | xcrun swift -
+          let a = RouteWaypoint(name: "起点", coordinate: .init(latitude: 37.33, longitude: -122.04))
+          let b = RouteWaypoint(name: "途经点", coordinate: .init(latitude: 37.35, longitude: -122.04))
+          let c = RouteWaypoint(name: "终点", coordinate: .init(latitude: 37.35, longitude: -122.02))
+          func leg(_ from: RouteWaypoint, _ to: RouteWaypoint, minutes: Double) -> RouteLeg {
+              let line = MKPolyline(coordinates: [from.coordinate, to.coordinate], count: 2)
+              let length = MKMapPoint(from.coordinate).distance(to: MKMapPoint(to.coordinate))
+              return RouteLeg(polyline: line, distance: length, expectedTravelTime: minutes * 60)
+          }
+          let legs = [leg(a, b, minutes: 10), leg(b, c, minutes: 20)]
+          let via = CLLocation(latitude: b.coordinate.latitude, longitude: b.coordinate.longitude)
+          let startTime = Date(timeIntervalSince1970: 1_700_000_000)
+          for mode in RouteTransportMode.allCases {
+              let plan = try RouteSimulationPlan(start: a, via: [b], destination: c, transportMode: mode, legs: legs)
+              for minutes in [45.0, 240.0] {
+                  let duration = minutes * 60
+                  let track = try plan.makeSimulationLocations(startingAt: startTime, duration: duration)
+                  let label = "\(mode.displayName) \(minutes) 分钟"
+                  precondition((3...3600).contains(track.count), "\(label) 采样点数量异常 \(track.count)")
+                  precondition(track.first?.timestamp == startTime, "\(label) 起始时间错误")
+                  precondition(track.last?.timestamp == startTime.addingTimeInterval(duration), "\(label) 总耗时错误")
+                  precondition(track.last?.speed == 0, "\(label) 终点速度未归零")
+                  precondition(zip(track, track.dropFirst()).allSatisfy { $0.0.timestamp < $0.1.timestamp },
+                               "\(label) 时间戳未严格递增")
+                  let hits = track.filter { $0.distance(from: via) < 0.5 }
+                  precondition(hits.count == 1, "\(label) 途经点应仅出现一次，实际 \(hits.count) 次")
+                  precondition(abs(hits[0].timestamp.timeIntervalSince(startTime) - duration / 3) < 0.001,
+                               "\(label) 应在第 \(minutes / 3) 分钟抵达途经点")
+                  let session = try ActiveRouteSession(route: plan, locations: track, customDuration: duration)
+                  let data = try JSONEncoder().encode(session)
+                  let restored = try JSONDecoder().decode(ActiveRouteSession.self, from: data)
+                  let atVia = hits[0].timestamp
+                  precondition(restored.expectedTravelTime == duration, "\(label) 会话时长错误")
+                  precondition(restored.remainingViaPoints(at: startTime).count == 1, "\(label) 途经点丢失")
+                  precondition(restored.remainingViaPoints(at: atVia).isEmpty, "\(label) 不应折返途经点")
+                  precondition(restored.coordinate(at: atVia) == SimulatedCoordinate(hits[0].coordinate),
+                               "\(label) 定点交接位置错误")
+                  precondition(restored.progress(at: startTime.addingTimeInterval(duration / 2)) == 0.5,
+                               "\(label) 进度与总耗时不符")
+                  print("\(label) 验证通过，共 \(track.count) 个点")
+              }
+          }
+          let direct = try RouteSimulationPlan(start: a, via: [], destination: b, transportMode: .walking, legs: [legs[0]])
+          let auto = try direct.makeSimulationLocations(startingAt: startTime, duration: direct.expectedTravelTime)
+          precondition(auto.last?.timestamp == startTime.addingTimeInterval(600), "留空应沿用地图预估")
+          let loop = try RouteSimulationPlan(start: a, via: [b, c], destination: a, transportMode: .driving,
+                                             legs: legs + [leg(c, a, minutes: 30)])
+          let short = try loop.makeSimulationLocations(startingAt: startTime, duration: 60)
+          let trip = try ActiveRouteSession(route: loop, locations: short, customDuration: 60)
+          precondition(trip.remainingViaPoints(at: startTime.addingTimeInterval(10)).map(\.name) == [c.name],
+                       "续走只能保留未经过的途经点")
+          precondition(trip.remainingViaPoints(at: startTime.addingTimeInterval(30)).isEmpty, "第二个途经点时间错误")
+          SWIFT
+
       - name: Install ldid
         run: brew install ldid
 

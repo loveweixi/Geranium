@@ -5,7 +5,7 @@ import UIKit
 struct LocSimView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var locationAuthorization = LocationAuthorizationModel()
-    @StateObject private var searchModel = LocationSearchModel()
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var interactionMode: InteractionMode = .point
     @State private var selectedCoordinate: SimulatedCoordinate?
@@ -15,60 +15,85 @@ struct LocSimView: View {
     @State private var mapErrorMessage: String?
     @State private var mapIdentity = UUID()
     @State private var savedLocations: [SavedLocation] = []
-    @State private var searchText = ""
+    @State private var panelHeight: CGFloat = 0
+    @State private var panelCollapsed = false
+    @State private var tappedWaypoint: RouteWaypoint?
+    @State private var choosingMapAction = false
     @State private var isShowingAddLocation = false
     @State private var isShowingFavorites = false
     @State private var status: Status = .waitingForSelection
 
     @State private var routeStart: RouteWaypoint?
     @State private var routeDestination: RouteWaypoint?
+    @State private var viaPoints: [RouteWaypoint] = []
+    @State private var customDuration: TimeInterval?
+    @State private var isEditingViaPoints = false
+    @State private var isEditingDuration = false
     @State private var routeTransportMode: RouteTransportMode = .driving
     @State private var routePlan: RouteSimulationPlan?
     @State private var routeState: RouteState = .idle
     @State private var routeErrorMessage: String?
     @State private var routeEndpointTarget: RouteEndpointTarget?
     @State private var activeRouteSession: ActiveRouteSession?
-    @State private var currentDirections: MKDirections?
-    @State private var routeRequestID: UUID?
+    @State private var planningTask: Task<Void, Never>?
 
     var body: some View {
+        mapScreen
+            .confirmationDialog(
+                "将地图选点用于", isPresented: $choosingMapAction,
+                titleVisibility: .visible, presenting: tappedWaypoint
+            ) { waypoint in
+                Button("添加为途经点") { setRouteEndpoint(.via, waypoint: waypoint) }
+                Button("设为起点") { setRouteEndpoint(.start, waypoint: waypoint) }
+                Button("设为终点") { setRouteEndpoint(.destination, waypoint: waypoint) }
+                Button("取消", role: .cancel) {}
+            }
+    }
+
+    private var mapScreen: some View {
         ZStack {
             Color(uiColor: .secondarySystemBackground)
                 .ignoresSafeArea()
 
             CustomMapView(
-                selectedCoordinate: $selectedCoordinate,
+                selectedCoordinate: mapSelection,
                 selectedName: $selectedName,
                 errorMessage: $mapErrorMessage,
-                cameraTarget: mapCameraTarget,
-                routeOverlay: currentRouteOverlay
+                cameraTarget: interactionMode == .route && routePlan != nil ? nil : mapCameraTarget,
+                routeOverlay: currentRouteOverlay,
+                panelHeight: panelHeight,
+                onRouteTap: interactionMode == .route ? handleRouteTap : nil
             )
             .id(mapIdentity)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
 
-            VStack(spacing: 10) {
-                if interactionMode == .point {
-                    searchPanel
+            GeometryReader { bounds in
+                VStack(spacing: 8) {
+                    if let mapErrorMessage {
+                        mapErrorBanner(mapErrorMessage)
+                    } else if interactionMode == .point {
+                        searchPanel
+                    } else if activeRouteSession == nil && routePlan == nil && !panelCollapsed {
+                        routeMapHint
+                    }
+                    Spacer(minLength: 0)
+                    controlPanel(maxHeight: max(134, bounds.size.height - 136))
+                        .background(GeometryReader { panel in
+                            Color.clear.preference(key: PanelHeightKey.self, value: panel.size.height)
+                        })
+                        .onPreferenceChange(PanelHeightKey.self) { panelHeight = $0 }
                 }
-
-                if let mapErrorMessage {
-                    mapErrorBanner(mapErrorMessage)
-                }
-
-                Spacer(minLength: 120)
-
-                controlPanel
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
         }
         .sheet(isPresented: $isShowingAddLocation) {
             LocationEditorView(
                 title: "添加位置",
                 initialName: selectedName ?? "",
-                initialCoordinate: selectedCoordinate
+                initialCoordinate: pointTarget
             ) { name, coordinate in
                 savedLocations = SavedLocationStore.add(
                     name: name,
@@ -88,11 +113,36 @@ struct LocSimView: View {
         .sheet(item: $routeEndpointTarget) { target in
             RouteEndpointSearchView(
                 target: target,
-                nearbyCoordinate: routeSearchAnchor(for: target),
-                mapSelection: selectedCoordinate,
+                nearbyCoordinate: target == .point ? pointTarget : routeSearchAnchor(for: target),
+                mapSelection: target == .point ? nil : (activeCoordinate ?? selectedCoordinate),
                 savedLocations: savedLocations
             ) { waypoint in
-                setRouteEndpoint(target, waypoint: waypoint)
+                if target == .point {
+                    selectAndCenter(
+                        SimulatedCoordinate(CoordTransform.gcj02ToWgs84(waypoint.coordinate)),
+                        name: waypoint.name
+                    )
+                } else {
+                    setRouteEndpoint(target, waypoint: waypoint)
+                }
+            }
+        }
+        .sheet(isPresented: $isEditingViaPoints) {
+            ViaPointEditor(
+                points: viaPoints,
+                start: routeStart,
+                destination: routeDestination,
+                mapSelection: activeCoordinate ?? selectedCoordinate,
+                savedLocations: savedLocations
+            ) { points in
+                guard points != viaPoints else { return }
+                viaPoints = points
+                recalculateRouteIfPossible()
+            }
+        }
+        .sheet(isPresented: $isEditingDuration) {
+            RouteDurationEditor(duration: customDuration, estimate: routePlan?.expectedTravelTime) {
+                customDuration = $0
             }
         }
         .onAppear {
@@ -102,6 +152,7 @@ struct LocSimView: View {
         }
         .onChange(of: selectedCoordinate) { newCoordinate in
             guard newCoordinate != nil else { return }
+            if interactionMode == .point { panelCollapsed = false }
             if activeCoordinate == nil {
                 status = .ready
             }
@@ -116,151 +167,135 @@ struct LocSimView: View {
             recalculateRouteIfPossible()
         }
         .onChange(of: interactionMode) { newMode in
-            guard newMode == .route,
-                  routeStart == nil,
-                  let selectedCoordinate else { return }
-            routeStart = RouteWaypoint(
-                name: selectedName ?? "地图选点",
-                coordinate: CoordTransform.wgs84ToGcj02(
-                    selectedCoordinate.coreLocationCoordinate
-                )
-            )
+            panelCollapsed = false
+            if newMode == .route, activeRouteSession == nil {
+                if routeStart == nil, let point = activeCoordinate ?? selectedCoordinate {
+                    routeStart = RouteWaypoint(
+                        name: activeCoordinate == nil ? (selectedName ?? "地图选点") : "当前定点",
+                        coordinate: CoordTransform.wgs84ToGcj02(point.coreLocationCoordinate)
+                    )
+                }
+                if routePlan == nil, planningTask == nil {
+                    recalculateRouteIfPossible()
+                }
+            }
+            if newMode == .point, activeRouteSession != nil, selectedCoordinate == nil {
+                mapCameraTarget = MapCameraTarget(coordinate: nil)
+            }
         }
+    }
+
+    private var mapSelection: Binding<SimulatedCoordinate?> {
+        if interactionMode == .point { return $selectedCoordinate }
+        guard activeRouteSession == nil, let start = routeStart else { return .constant(nil) }
+        return .constant(SimulatedCoordinate(CoordTransform.gcj02ToWgs84(start.coordinate)))
     }
 
     private var searchPanel: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
+        Button {
+            routeEndpointTarget = .point
+        } label: {
+            HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
-
-                TextField("搜索地点或地址", text: $searchText)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .submitLabel(.search)
-                    .onSubmit {
-                        performSearch()
-                    }
-
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                        searchModel.clear()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清空搜索")
-                }
-
-                if searchModel.isSearching {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Button {
-                        performSearch()
-                    } label: {
-                        Text("搜索")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .disabled(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+                Text("搜索地点或地址")
+                Spacer()
             }
-
-            if !searchModel.results.isEmpty {
-                Divider()
-
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(searchModel.results) { result in
-                            Button {
-                                selectSearchResult(result)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "mappin.and.ellipse")
-                                        .foregroundColor(.accentColor)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(result.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundColor(.primary)
-                                            .lineLimit(1)
-                                        if !result.subtitle.isEmpty {
-                                            Text(result.subtitle)
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(2)
-                                        }
-                                    }
-
-                                    Spacer()
-                                }
-                                .padding(.vertical, 8)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if result.id != searchModel.results.last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 160)
-            } else if let errorMessage = searchModel.errorMessage {
-                Divider()
-                Text(errorMessage)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: 560, minHeight: 48)
+            .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
         }
-        .padding(12)
-        .frame(maxWidth: 560)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .buttonStyle(.plain)
     }
 
-    private var controlPanel: some View {
-        VStack(spacing: 12) {
-            Picker("模拟方式", selection: $interactionMode) {
-                ForEach(InteractionMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+    private var routeMapHint: some View {
+        let hint = routeStart == nil ? "轻点地图选起点" :
+            (routeDestination == nil ? "轻点地图选终点" : "轻点地图添加途经点或更换起终点")
+        return Label(hint, systemImage: "hand.tap")
+            .font(.footnote.weight(.medium))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.thickMaterial, in: Capsule())
+            .allowsHitTesting(false)
+    }
+
+    private func handleRouteTap(_ coordinate: CLLocationCoordinate2D) {
+        guard activeRouteSession == nil, routeState != .starting else { return }
+        panelCollapsed = false
+        let wgs = SimulatedCoordinate(CoordTransform.gcj02ToWgs84(coordinate))
+        let waypoint = RouteWaypoint(
+            name: String(format: "%.4f, %.4f", wgs.latitude, wgs.longitude),
+            coordinate: coordinate
+        )
+        if routeStart == nil {
+            setRouteEndpoint(.start, waypoint: waypoint)
+        } else if routeDestination == nil {
+            setRouteEndpoint(.destination, waypoint: waypoint)
+        } else {
+            tappedWaypoint = waypoint
+            choosingMapAction = true
+        }
+    }
+
+    private func controlPanel(maxHeight: CGFloat) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("模拟方式", selection: $interactionMode) {
+                    ForEach(InteractionMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Button {
+                    panelCollapsed.toggle()
+                } label: {
+                    Image(systemName: panelCollapsed ? "chevron.up" : "chevron.down")
+                        .font(.headline)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(panelCollapsed ? "展开操作面板" : "收起操作面板")
+            }
+
+            if panelCollapsed {
+                if let session = activeRouteSession {
+                    routeProgress(session, compact: true)
+                } else if activeCoordinate != nil {
+                    Label("定点进行中", systemImage: "location.fill")
+                        .font(.subheadline.weight(.medium))
+                }
+            } else {
+                PanelBody(maxHeight: maxHeight - 76) {
+                    if interactionMode == .point {
+                        pointControlContent
+                    } else {
+                        routeControlContent
+                    }
                 }
             }
-            .pickerStyle(.segmented)
-            .disabled(isAnySimulationActive)
-
-            if interactionMode == .point {
-                pointControlContent
-            } else {
-                routeControlContent
-            }
         }
-        .padding(16)
+        .disabled(routeState == .starting)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, panelCollapsed ? 8 : 16)
         .frame(maxWidth: 560)
-        .background(.thickMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.2), radius: 16, y: 7)
+        .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
     }
 
     private var pointControlContent: some View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: selectedCoordinate == nil ? "hand.tap.fill" : "mappin.circle.fill")
+                Image(systemName: pointTarget == nil ? "hand.tap.fill" : "mappin.circle.fill")
                     .font(.title2)
-                    .foregroundColor(selectedCoordinate == nil ? .secondary : .accentColor)
+                    .foregroundColor(pointTarget == nil ? .secondary : .accentColor)
                     .frame(width: 38, height: 38)
                     .background(
                         Circle()
                             .fill(
-                                selectedCoordinate == nil
+                                pointTarget == nil
                                     ? Color.secondary.opacity(0.12)
                                     : Color.accentColor.opacity(0.14)
                             )
@@ -277,6 +312,14 @@ struct LocSimView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                     }
+                } else if let session = activeRouteSession, session.samples != nil {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("当前轨迹位置")
+                            .font(.subheadline.weight(.semibold))
+                        Text("切换时原地定点，也可另选位置")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("选择一个位置")
@@ -288,44 +331,32 @@ struct LocSimView: View {
                 }
 
                 Spacer()
-                statusLabel
+                if activeRouteSession != nil, selectedCoordinate != nil {
+                    Button("用轨迹位置") {
+                        selectedCoordinate = nil
+                        selectedName = nil
+                        mapCameraTarget = MapCameraTarget(coordinate: nil)
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44)
+                } else if let session = activeRouteSession {
+                    TimelineView(.periodic(from: Date(), by: 1)) { context in
+                        Text(context.date >= session.expectedArrivalAt ? "轨迹已到达" : "轨迹进行中")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.green)
+                    }
+                } else {
+                    statusLabel
+                }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    startSimulation()
-                } label: {
-                    Label("开始", systemImage: "location.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 46)
+            simulationActions {
+                Button(action: startSimulation) {
+                    Text(activeRouteSession == nil ? "开始" : "切换到定点")
+                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .disabled(selectedCoordinate == nil || activeCoordinate != nil)
-
-                Button(role: .destructive) {
-                    stopSimulation()
-                } label: {
-                    Label("结束", systemImage: "location.slash.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 46)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(activeCoordinate == nil)
-
-                Button {
-                    restoreRealLocation()
-                } label: {
-                    Label("恢复", systemImage: "location.circle.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 46)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
+                .disabled(pointTarget == nil || activeCoordinate != nil)
             }
 
             HStack(spacing: 10) {
@@ -354,59 +385,71 @@ struct LocSimView: View {
     }
 
     private var routeDraftContent: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
+            if activeCoordinate != nil {
+                HStack(spacing: 8) {
+                    Label("定点进行中", systemImage: "location.fill")
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Button(role: .destructive, action: stopSimulation) {
+                        Text("结束").frame(minHeight: 32)
+                    }
+                    Button(action: restoreRealLocation) {
+                        Text("恢复").frame(minHeight: 32)
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.bordered)
+            }
+
             HStack(spacing: 8) {
                 VStack(spacing: 0) {
-                    routeEndpointButton(
-                        title: "起点",
-                        waypoint: routeStart,
-                        color: .green
-                    ) {
+                    routeEndpointButton(title: "起点", waypoint: routeStart, color: .green) {
                         routeEndpointTarget = .start
                     }
-                    .disabled(routeState == .starting)
-
-                    Divider()
-                        .padding(.leading, 38)
-
-                    routeEndpointButton(
-                        title: "终点",
-                        waypoint: routeDestination,
-                        color: .red
-                    ) {
+                    Divider().padding(.leading, 32)
+                    routeEndpointButton(title: "终点", waypoint: routeDestination, color: .red) {
                         routeEndpointTarget = .destination
                     }
-                    .disabled(routeState == .starting)
                 }
                 .background(Color(uiColor: .secondarySystemBackground).opacity(0.76))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                Button {
-                    swapRouteEndpoints()
-                } label: {
+                Button(action: swapRouteEndpoints) {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.headline)
-                        .frame(width: 40, height: 82)
+                        .frame(width: 32, height: 68)
                 }
                 .buttonStyle(.bordered)
-                .disabled(
-                    (routeStart == nil && routeDestination == nil)
-                        || routeState == .starting
-                )
-                .accessibilityLabel("交换起点和终点")
+                .disabled(routeStart == nil && routeDestination == nil)
+                .accessibilityLabel("反转路线及途经点顺序")
+            }
+
+            HStack(spacing: 8) {
+                panelActionButton(
+                    title: viaPoints.isEmpty ? "添加途经点" : "途经点 \(viaPoints.count)",
+                    systemImage: viaPoints.isEmpty ? "plus.circle" : "list.number"
+                ) {
+                    if viaPoints.isEmpty {
+                        routeEndpointTarget = .via
+                    } else {
+                        isEditingViaPoints = true
+                    }
+                }
+                panelActionButton(
+                    title: customDuration.map { "总耗时 " + formatDuration($0) } ?? "设置总耗时",
+                    systemImage: "clock"
+                ) {
+                    isEditingDuration = true
+                }
             }
 
             Picker("出行方式", selection: $routeTransportMode) {
                 ForEach(RouteTransportMode.allCases) { mode in
-                    Label(
-                        mode.displayName,
-                        systemImage: mode == .driving ? "car.fill" : "figure.walk"
-                    )
-                    .tag(mode)
+                    Text(mode.displayName).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(routeState == .calculating || routeState == .starting)
 
             if let routeErrorMessage {
                 Label(routeErrorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -416,55 +459,48 @@ struct LocSimView: View {
             }
 
             if let routePlan {
-                HStack(spacing: 8) {
-                    Label(formatDistance(routePlan.distance), systemImage: "map")
-                    Text("·")
+                HStack {
+                    Text(formatDistance(routePlan.distance))
+                    Text("地图预计 \(formatDuration(routePlan.expectedTravelTime))")
                         .foregroundColor(.secondary)
-                    Label(
-                        "预计 \(formatDuration(routePlan.expectedTravelTime))",
-                        systemImage: "clock"
-                    )
-                    Spacer()
+                    Spacer(minLength: 0)
+                    if let customDuration {
+                        Text(String(format: "均速 %.1f km/h", routePlan.distance * 3.6 / customDuration))
+                            .foregroundColor(.primary)
+                            .monospacedDigit()
+                    }
                 }
-                .font(.subheadline.weight(.medium))
+                .font(.footnote.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
 
                 HStack(spacing: 8) {
                     routePrimaryButton(
-                        title: routeState == .starting ? "正在启动" : "开始",
+                        title: routeState == .starting ? "正在启动" : (activeCoordinate == nil ? "开始" : "切换到轨迹"),
                         systemImage: routeState == .starting ? "hourglass" : "location.fill",
-                        color: .green
-                    ) {
-                        startRouteSimulation()
-                    }
-                    .disabled(routeState == .starting)
-
-                    Button {
-                        calculateRoute()
-                    } label: {
+                        color: .accentColor,
+                        action: startRouteSimulation
+                    )
+                    Button(action: recalculateRouteIfPossible) {
                         Label("重算", systemImage: "arrow.clockwise")
                             .font(.headline)
-                            .frame(maxWidth: .infinity)
                             .frame(minHeight: 46)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(routeState == .starting)
                 }
             } else if routeState == .calculating {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text("正在规划路线…")
-                        .font(.subheadline.weight(.medium))
                     Spacer()
+                    Button("取消", action: invalidateRoutePlan)
                 }
                 .frame(minHeight: 46)
             } else {
                 routePrimaryButton(
-                    title: "规划路线",
-                    systemImage: "map.fill",
-                    color: .blue
-                ) {
-                    calculateRoute()
-                }
+                    title: "规划路线", systemImage: "map.fill", color: .blue,
+                    action: recalculateRouteIfPossible
+                )
                 .disabled(routeStart == nil || routeDestination == nil)
             }
         }
@@ -472,56 +508,102 @@ struct LocSimView: View {
 
     private func activeRouteContent(_ session: ActiveRouteSession) -> some View {
         VStack(spacing: 12) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: session.transportMode == .driving ? "car.fill" : "figure.walk")
                     .font(.title2)
-                    .foregroundColor(.green)
-                    .frame(width: 38, height: 38)
-                    .background(Circle().fill(Color.green.opacity(0.14)))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(session.startName.isEmpty ? "起点" : session.startName) → \(session.destinationName.isEmpty ? "终点" : session.destinationName)")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Text("\(formatDistance(session.distance)) · \(session.transportMode.displayName)")
-                        .font(.caption)
+                    .foregroundColor(.accentColor)
+                    .frame(width: 40, height: 40)
+                    .background(Circle().fill(Color.accentColor.opacity(0.12)))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(session.startName) → \(session.destinationName)")
+                        .font(.headline)
+                        .lineLimit(2)
+                    Text("\(session.transportMode.displayName) · \(formatDistance(session.distance)) · 全程 \(formatDuration(session.expectedTravelTime))")
+                        .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
-
+                Spacer(minLength: 0)
             }
-
-            TimelineView(.periodic(from: Date(), by: 1)) { context in
-                VStack(spacing: 6) {
-                    HStack {
-                        Text(context.date >= session.expectedArrivalAt ? "已到达" : "进行中")
-                            .fontWeight(.semibold)
-                            .foregroundColor(
-                                context.date >= session.expectedArrivalAt ? .blue : .green
-                            )
-                        Spacer()
-                        Text(routeRemainingText(session, at: context.date))
+            routeProgress(session, compact: false)
+            simulationActions {
+                if session.samples != nil {
+                    Button {
+                        switchToPoint(selection: nil)
+                    } label: {
+                        Text("切换到定点").frame(maxWidth: .infinity, minHeight: 36)
                     }
-                    .font(.caption)
-
-                    ProgressView(value: session.progress(at: context.date))
-                        .tint(context.date >= session.expectedArrivalAt ? .blue : .green)
-
-                    Text("进度 \(Int(session.progress(at: context.date) * 100))%")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-
-            HStack(spacing: 8) {
-                routePrimaryButton(title: "结束", systemImage: "location.slash.fill", color: .red) {
-                    stopRouteSimulation()
-                }
-                routePrimaryButton(title: "恢复", systemImage: "location.circle.fill", color: .blue) {
-                    restoreRealLocation()
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityHint("停在当前轨迹位置")
                 }
             }
         }
+    }
+
+    private func simulationActions<Primary: View>(@ViewBuilder primary: () -> Primary) -> some View {
+        Group {
+            if dynamicTypeSize >= .xxLarge {
+                VStack(spacing: 8) {
+                    primary()
+                    stopAndRestoreButtons
+                }
+            } else {
+                HStack(spacing: 8) {
+                    primary()
+                    stopAndRestoreButtons
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            }
+        }
+        .font(.headline)
+    }
+
+    private func routeProgress(_ session: ActiveRouteSession, compact: Bool) -> some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            let date = context.date
+            let arrived = date >= session.expectedArrivalAt
+            let progress = session.progress(at: date)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(arrived ? "已到达终点" : "轨迹进行中 · \(Int(progress * 100))%")
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Text(arrived ? "已停留" : routeRemainingText(session, at: date))
+                        .foregroundColor(.secondary)
+                }
+                .font(.subheadline)
+                .monospacedDigit()
+                ProgressView(value: progress)
+                    .tint(Color.accentColor)
+                if !compact && !arrived {
+                    let next = session.remainingViaPoints(at: date).first
+                    HStack {
+                        Text("下一站  \(next?.name ?? session.destinationName)")
+                            .lineLimit(1)
+                        Spacer()
+                        Text("预计 \(session.expectedArrivalAt, style: .time) 到达")
+                            .fixedSize()
+                    }
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stopAndRestoreButtons: some View {
+        Button(role: .destructive, action: stopSimulation) {
+            Text("结束").frame(maxWidth: .infinity, minHeight: 36)
+        }
+        .buttonStyle(.bordered)
+        .disabled(activeCoordinate == nil && activeRouteSession == nil)
+        Button(action: restoreRealLocation) {
+            Text("恢复").frame(maxWidth: .infinity, minHeight: 36)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityHint("结束模拟并返回真实位置")
     }
 
     private func routeEndpointButton(
@@ -625,7 +707,7 @@ struct LocSimView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .frame(maxWidth: .infinity)
-                .frame(minHeight: 42)
+                .frame(minHeight: 34)
         }
         .buttonStyle(.bordered)
     }
@@ -659,27 +741,29 @@ struct LocSimView: View {
         if let routePlan {
             return MapRouteOverlay(
                 id: routePlan.id,
-                displayCoordinates: routePlan.displayCoordinates
+                displayCoordinates: routePlan.displayCoordinates,
+                viaCoordinates: routePlan.viaCoordinates
             )
         }
         guard let activeRouteSession,
               activeRouteSession.routeDisplayCoordinates.count >= 2 else { return nil }
         return MapRouteOverlay(
             id: activeRouteSession.id,
-            displayCoordinates: activeRouteSession.routeDisplayCoordinates.map(
-                \.coreLocationCoordinate
-            )
+            displayCoordinates: activeRouteSession.routeDisplayCoordinates.map(\.coreLocationCoordinate),
+            viaCoordinates: activeRouteSession.viaPoints?.map(\.displayCoordinate.coreLocationCoordinate) ?? []
         )
     }
 
-    private var isAnySimulationActive: Bool {
-        activeCoordinate != nil || activeRouteSession != nil || routeState == .starting
+    private var pointTarget: SimulatedCoordinate? {
+        selectedCoordinate ?? activeRouteSession?.coordinate(at: Date())
     }
 
     private func routeSearchAnchor(
         for target: RouteEndpointTarget
     ) -> SimulatedCoordinate? {
-        let oppositeEndpoint = target == .start ? routeDestination : routeStart
+        let oppositeEndpoint = target == .start
+            ? (viaPoints.first ?? routeDestination)
+            : (viaPoints.last ?? routeStart)
         guard let oppositeEndpoint else { return selectedCoordinate }
         return SimulatedCoordinate(
             CoordTransform.gcj02ToWgs84(oppositeEndpoint.coordinate)
@@ -695,6 +779,10 @@ struct LocSimView: View {
             routeStart = waypoint
         case .destination:
             routeDestination = waypoint
+        case .via:
+            viaPoints.append(waypoint)
+        case .point:
+            return
         }
         recalculateRouteIfPossible()
     }
@@ -703,70 +791,57 @@ struct LocSimView: View {
         let oldStart = routeStart
         routeStart = routeDestination
         routeDestination = oldStart
+        viaPoints.reverse()
         recalculateRouteIfPossible()
     }
 
     private func recalculateRouteIfPossible() {
+        guard activeRouteSession == nil, routeState != .starting else { return }
         invalidateRoutePlan()
-        guard routeStart != nil, routeDestination != nil else { return }
-        calculateRoute()
+        guard let routeStart, let routeDestination else { return }
+        let mode = routeTransportMode
+        let stops = viaPoints
+        routeState = .calculating
+        planningTask = Task { @MainActor in
+            do {
+                let plan = try await RouteSimulationPlanner.calculateRoute(
+                    from: routeStart, via: stops, to: routeDestination, mode: mode
+                )
+                guard !Task.isCancelled else { return }
+                routePlan = plan
+                routeState = .ready
+            } catch {
+                guard !Task.isCancelled else { return }
+                routeErrorMessage = error.localizedDescription
+                routeState = .idle
+            }
+            planningTask = nil
+        }
     }
 
     private func invalidateRoutePlan() {
-        guard activeRouteSession == nil, routeState != .starting else { return }
-        currentDirections?.cancel()
-        currentDirections = nil
-        routeRequestID = nil
+        planningTask?.cancel()
+        planningTask = nil
         routePlan = nil
         routeErrorMessage = nil
         routeState = .idle
     }
 
-    private func calculateRoute() {
-        guard let routeStart, let routeDestination else { return }
-
-        currentDirections?.cancel()
-        routePlan = nil
-        routeErrorMessage = nil
-        routeState = .calculating
-        let requestID = UUID()
-        routeRequestID = requestID
-
-        currentDirections = RouteSimulationPlanner.calculateRoute(
-            from: routeStart,
-            to: routeDestination,
-            mode: routeTransportMode
-        ) { result in
-            DispatchQueue.main.async {
-                guard routeRequestID == requestID else { return }
-                currentDirections = nil
-                routeRequestID = nil
-
-                switch result {
-                case .success(let plan):
-                    routePlan = plan
-                    routeState = .ready
-                case .failure(let error):
-                    routeErrorMessage = error.localizedDescription
-                    routeState = .idle
-                }
-            }
-        }
-    }
-
     private func startRouteSimulation() {
-        guard activeCoordinate == nil,
-              activeRouteSession == nil,
-              let routePlan else { return }
-
+        guard routeState == .ready, activeRouteSession == nil, let routePlan else { return }
+        let duration = customDuration
         routeState = .starting
         routeErrorMessage = nil
-
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let session = try LocSimManager.start(route: routePlan)
+                let session = try LocSimManager.start(route: routePlan, customDuration: duration)
                 DispatchQueue.main.async {
+                    activeCoordinate = nil
                     activeRouteSession = session
+                    selectedCoordinate = nil
+                    selectedName = nil
+                    mapCameraTarget = nil
+                    status = .waitingForSelection
                     routeState = .active
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
@@ -780,19 +855,23 @@ struct LocSimView: View {
         }
     }
 
-    private func stopRouteSimulation() {
-        LocSimManager.stopRoute()
-        activeRouteSession = nil
-        routeState = routePlan == nil ? .stopped : .ready
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-    }
-
     private func restoreRouteSessionIfNeeded() {
-        guard activeRouteSession == nil,
-              let persistedSession = LocSimManager.activeRouteSession else { return }
-        activeRouteSession = persistedSession
+        guard activeRouteSession == nil, activeCoordinate == nil, routeState != .starting,
+              let session = LocSimManager.activeRouteSession else { return }
+        activeRouteSession = session
         interactionMode = .route
-        routeState = persistedSession.isEstimatedComplete ? .arrived : .active
+        routeState = .active
+        routeTransportMode = session.transportMode
+        routeStart = RouteWaypoint(
+            name: session.startName, coordinate: session.startDisplayCoordinate.coreLocationCoordinate
+        )
+        routeDestination = RouteWaypoint(
+            name: session.destinationName, coordinate: session.destinationDisplayCoordinate.coreLocationCoordinate
+        )
+        viaPoints = (session.viaPoints ?? []).map {
+            RouteWaypoint(name: $0.name, coordinate: $0.displayCoordinate.coreLocationCoordinate)
+        }
+        customDuration = session.customDuration
     }
 
     private func formatDistance(_ distance: CLLocationDistance) -> String {
@@ -820,32 +899,11 @@ struct LocSimView: View {
         return remaining > 0 ? "剩余约 \(formatDuration(remaining))" : "已到达终点"
     }
 
-    private func performSearch() {
-        searchModel.search(
-            query: searchText,
-            near: selectedCoordinate
-        )
-    }
-
-    private func selectSearchResult(_ result: LocationSearchResult) {
-        let coordinate = SimulatedCoordinate(
-            CoordTransform.gcj02ToWgs84(result.coordinate)
-        )
-        searchText = ""
-        searchModel.clear()
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil,
-            from: nil,
-            for: nil
-        )
-        selectAndCenter(coordinate, name: result.name)
-    }
-
     private func selectAndCenter(
         _ coordinate: SimulatedCoordinate,
         name: String? = nil
     ) {
+        panelCollapsed = false
         selectedCoordinate = coordinate
         selectedName = name
         mapCameraTarget = MapCameraTarget(coordinate: coordinate)
@@ -859,35 +917,65 @@ struct LocSimView: View {
     }
 
     private func startSimulation() {
-        guard activeCoordinate == nil,
-              activeRouteSession == nil,
-              let selectedCoordinate else { return }
-        LocSimManager.start(at: selectedCoordinate)
-        activeCoordinate = selectedCoordinate
+        switchToPoint(selection: selectedCoordinate)
+    }
+
+    private func switchToPoint(selection: SimulatedCoordinate?) {
+        let date = Date()
+        guard routeState != .starting, activeCoordinate == nil,
+              let target = selection ?? activeRouteSession?.coordinate(at: date) else { return }
+        let name = selection == nil ? "轨迹定点" : selectedName
+        LocSimManager.start(at: target)
+        if let session = activeRouteSession {
+            let remaining = session.expectedArrivalAt.timeIntervalSince(date)
+            viaPoints = session.remainingViaPoints(at: date).map {
+                RouteWaypoint(name: $0.name, coordinate: $0.displayCoordinate.coreLocationCoordinate)
+            }
+            if remaining <= 0 {
+                routeDestination = nil
+            }
+            // 继续原行程时只沿用剩余时长；另选定点后由地图重估。
+            customDuration = selection == nil && session.customDuration != nil && remaining > 0
+                ? ceil(remaining / 60) * 60 : nil
+            if selection != nil {
+                viaPoints = []
+                routeDestination = nil
+            }
+        }
+        activeRouteSession = nil
+        activeCoordinate = target
+        interactionMode = .point
+        selectAndCenter(target, name: name)
         status = .simulating
+        invalidateRoutePlan()
+        routeStart = RouteWaypoint(
+            name: name ?? "当前定点",
+            coordinate: CoordTransform.wgs84ToGcj02(target.coreLocationCoordinate)
+        )
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
     private func stopSimulation() {
+        guard routeState != .starting else { return }
         LocSimManager.stop()
         activeCoordinate = nil
+        activeRouteSession = nil
+        if routeState == .active {
+            routeState = routePlan == nil ? .idle : .ready
+        }
         status = .stopped
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
     private func restoreRealLocation() {
-        LocSimManager.restoreRealLocation()
-        activeCoordinate = nil
-        activeRouteSession = nil
+        guard routeState != .starting else { return }
+        stopSimulation()
         selectedCoordinate = nil
         selectedName = nil
-        routePlan = nil
-        routeErrorMessage = nil
-        routeState = .restored
+        invalidateRoutePlan()
         mapCameraTarget = MapCameraTarget(coordinate: nil)
         status = .restored
         locationAuthorization.requestAuthorization()
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
     private func reloadSavedLocations() {
@@ -900,6 +988,31 @@ struct LocSimView: View {
         case simulating
         case stopped
         case restored
+    }
+}
+
+private struct PanelHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct PanelBody<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder var content: () -> Content
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        ScrollView(showsIndicators: height > maxHeight) {
+            content()
+                .background(GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { height = proxy.size.height }
+                        .onChange(of: proxy.size.height) { height = $0 }
+                })
+        }
+        .frame(height: height == 0 ? maxHeight : min(maxHeight, height))
     }
 }
 
@@ -920,17 +1033,23 @@ private enum InteractionMode: String, CaseIterable, Identifiable {
 }
 
 private enum RouteEndpointTarget: String, Identifiable {
+    case point
     case start
     case destination
+    case via
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .point:
+            return "选择定点"
         case .start:
             return "选择起点"
         case .destination:
             return "选择终点"
+        case .via:
+            return "选择途经点"
         }
     }
 }
@@ -941,15 +1060,126 @@ private enum RouteState: Equatable {
     case ready
     case starting
     case active
-    case arrived
-    case stopped
-    case restored
+}
+
+private struct ViaPointEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var points: [RouteWaypoint]
+    @State private var editingIndex: Int?
+    @State private var isPicking = false
+    let start: RouteWaypoint?
+    let destination: RouteWaypoint?
+    let mapSelection: SimulatedCoordinate?
+    let savedLocations: [SavedLocation]
+    let onSave: ([RouteWaypoint]) -> Void
+
+    init(
+        points: [RouteWaypoint], start: RouteWaypoint?, destination: RouteWaypoint?,
+        mapSelection: SimulatedCoordinate?, savedLocations: [SavedLocation],
+        onSave: @escaping ([RouteWaypoint]) -> Void
+    ) {
+        _points = State(initialValue: points)
+        self.start = start
+        self.destination = destination
+        self.mapSelection = mapSelection
+        self.savedLocations = savedLocations
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Label(start?.name ?? "待选起点", systemImage: "location.circle.fill")
+                        .foregroundColor(.green)
+                    ForEach(Array(points.enumerated()), id: \.offset) { index, waypoint in
+                        viaRow(waypoint, index: index)
+                    }
+                    .onDelete { points.remove(atOffsets: $0) }
+                    .onMove { points.move(fromOffsets: $0, toOffset: $1) }
+                    Button {
+                        editingIndex = nil
+                        isPicking = true
+                    } label: {
+                        Label("添加途经点", systemImage: "plus.circle.fill")
+                    }
+                    Label(destination?.name ?? "待选终点", systemImage: "flag.fill")
+                        .foregroundColor(.red)
+                } footer: {
+                    Text("点名称更换地点。可拖动排序，或点右侧菜单移动和删除。经过时不停留。")
+                }
+            }
+            .navigationTitle("途经点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        onSave(points)
+                        dismiss()
+                    }
+                }
+            }
+            .sheet(isPresented: $isPicking, onDismiss: { editingIndex = nil }) {
+                let anchor = points.last ?? start ?? destination
+                RouteEndpointSearchView(
+                    target: .via,
+                    nearbyCoordinate: anchor.map {
+                        SimulatedCoordinate(CoordTransform.gcj02ToWgs84($0.coordinate))
+                    } ?? mapSelection,
+                    mapSelection: mapSelection,
+                    savedLocations: savedLocations
+                ) { waypoint in
+                    if let editingIndex {
+                        points[editingIndex] = waypoint
+                    } else {
+                        points.append(waypoint)
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func viaRow(_ waypoint: RouteWaypoint, index: Int) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                editingIndex = index
+                isPicking = true
+            } label: {
+                HStack {
+                    Text("\(index + 1)")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.indigo))
+                    Text(waypoint.name).foregroundColor(.primary)
+                    Spacer()
+                    Image(systemName: "pencil")
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            Menu {
+                Button("上移") { points.swapAt(index, index - 1) }.disabled(index == 0)
+                Button("下移") { points.swapAt(index, index + 1) }.disabled(index + 1 >= points.count)
+                Button("删除", role: .destructive) { points.remove(at: index) }
+            } label: {
+                Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("调整第 \(index + 1) 个途经点")
+        }
+    }
 }
 
 private struct RouteEndpointSearchView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var searchModel = LocationSearchModel()
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
 
     let target: RouteEndpointTarget
     let nearbyCoordinate: SimulatedCoordinate?
@@ -964,10 +1194,12 @@ private struct RouteEndpointSearchView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundColor(.secondary)
                     TextField("搜索地点或地址", text: $query)
+                        .focused($searchFocused)
                         .textInputAutocapitalization(.never)
                         .disableAutocorrection(true)
                         .submitLabel(.search)
-                        .onSubmit(performSearch)
+                        .onSubmit { performSearch() }
+                        .onChange(of: query) { _ in searchModel.clear() }
 
                     if !query.isEmpty {
                         Button {
@@ -978,6 +1210,8 @@ private struct RouteEndpointSearchView: View {
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清空搜索")
+                        .frame(width: 44, height: 44)
                     }
 
                     if searchModel.isSearching {
@@ -986,6 +1220,7 @@ private struct RouteEndpointSearchView: View {
                     } else {
                         Button("搜索", action: performSearch)
                             .font(.subheadline.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
                             .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
@@ -993,7 +1228,7 @@ private struct RouteEndpointSearchView: View {
                 .background(Color(uiColor: .secondarySystemBackground))
 
                 List {
-                    if let mapSelection {
+                    if query.isEmpty, let mapSelection {
                         Section("地图") {
                             Button {
                                 select(
@@ -1008,7 +1243,7 @@ private struct RouteEndpointSearchView: View {
                         }
                     }
 
-                    if !savedLocations.isEmpty {
+                    if query.isEmpty && !savedLocations.isEmpty {
                         Section("收藏夹") {
                             ForEach(savedLocations) { location in
                                 Button {
@@ -1064,6 +1299,7 @@ private struct RouteEndpointSearchView: View {
                 }
                 .listStyle(.insetGrouped)
             }
+            .onAppear { searchFocused = true }
             .navigationTitle(target.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1078,6 +1314,7 @@ private struct RouteEndpointSearchView: View {
     }
 
     private func performSearch() {
+        searchFocused = false
         searchModel.search(query: query, near: nearbyCoordinate)
     }
 
@@ -1387,5 +1624,87 @@ private final class LocationSearchModel: ObservableObject {
         results = []
         errorMessage = nil
         isSearching = false
+    }
+}
+
+private struct RouteDurationEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var hours: String
+    @State private var minutes: String
+    private let estimate: TimeInterval?
+    private let onSave: (TimeInterval?) -> Void
+
+    init(duration: TimeInterval?, estimate: TimeInterval?, onSave: @escaping (TimeInterval?) -> Void) {
+        let total = duration.flatMap { Int(exactly: ceil($0 / 60)) }
+        _hours = State(initialValue: total.map { String($0 / 60) } ?? "")
+        _minutes = State(initialValue: total.map { String($0 % 60) } ?? "")
+        self.estimate = estimate
+        self.onSave = onSave
+    }
+
+    private var customDuration: TimeInterval? {
+        guard let h = UInt(hours.isEmpty ? "0" : hours),
+              let m = UInt(minutes.isEmpty ? "0" : minutes), m < 60 else { return nil }
+        let seconds = TimeInterval(h) * 3600 + TimeInterval(m) * 60
+        guard seconds > 0, seconds < Date.distantFuture.timeIntervalSinceNow else { return nil }
+        return seconds
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    HStack {
+                        TextField("0", text: $hours).accessibilityLabel("小时")
+                        Text("小时")
+                        TextField("0", text: $minutes).accessibilityLabel("分钟")
+                        Text("分钟")
+                    }
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .monospacedDigit()
+                } header: {
+                    Text("全程总耗时")
+                } footer: {
+                    if hours.isEmpty && minutes.isEmpty {
+                        Text("两项留空时自动使用地图预估。")
+                    } else if customDuration == nil {
+                        Text("请输入有效的整数时长，至少 1 分钟，分钟栏填 0 至 59。")
+                            .foregroundColor(.red)
+                    } else {
+                        Text("各段按地图预计时间的比例分配总耗时，途经点不停留。")
+                    }
+                }
+
+                Button {
+                    save(nil)
+                } label: {
+                    HStack {
+                        Text("使用地图预估")
+                        Spacer()
+                        if let estimate, let total = Int(exactly: ceil(estimate / 60)) {
+                            Text("约 \(total) 分钟").foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("总耗时")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save(customDuration) }
+                        .disabled((!hours.isEmpty || !minutes.isEmpty) && customDuration == nil)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func save(_ duration: TimeInterval?) {
+        onSave(duration)
+        dismiss()
     }
 }
