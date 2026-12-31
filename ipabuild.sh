@@ -10,6 +10,7 @@ BUILD_ROOT="$PROJECT_ROOT/build"
 DERIVED_DATA="$BUILD_ROOT/DerivedData"
 BUILT_APP="$DERIVED_DATA/Build/Products/Release-iphoneos/$APP_NAME.app"
 TARGET_APP="$BUILD_ROOT/$APP_NAME.app"
+TARGET_IPA="$BUILD_ROOT/$APP_NAME.ipa"
 TARGET_TIPA="$BUILD_ROOT/$APP_NAME.tipa"
 
 rm -rf "$BUILD_ROOT"
@@ -48,8 +49,10 @@ mkdir -p "$PAYLOAD_DIR"
 cp -R "$TARGET_APP" "$PAYLOAD_DIR/$APP_NAME.app"
 (
     cd "$BUILD_ROOT"
-    zip -qry "$TARGET_TIPA" Payload
+    zip -qry "$TARGET_IPA" Payload
 )
+cp "$TARGET_IPA" "$TARGET_TIPA"
 
 rm -rf "$PAYLOAD_DIR" "$TARGET_APP"
+echo "Created $TARGET_IPA"
 echo "Created $TARGET_TIPA"

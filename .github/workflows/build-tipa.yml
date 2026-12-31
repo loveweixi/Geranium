@@ -88,18 +88,30 @@ jobs:
       - name: Install ldid
         run: brew install ldid
 
-      - name: Build Geranium.tipa
+      - name: 构建 IPA 和 TIPA 安装包
         run: |
           chmod +x ipabuild.sh
           ./ipabuild.sh
 
-      - name: Verify package
+      - name: 校验安装包完整性和内容一致性
         run: |
-          test -s build/Geranium.tipa
-          unzip -t build/Geranium.tipa
+          test -s build/Geranium.ipa
+          cmp build/Geranium.ipa build/Geranium.tipa
+          unzip -t build/Geranium.ipa
+          shasum -a 256 build/Geranium.ipa | tee build/Geranium.ipa.sha256
           shasum -a 256 build/Geranium.tipa | tee build/Geranium.tipa.sha256
 
-      - name: Upload TrollStore package
+      - name: 上传 IPA 安装包
+        uses: actions/upload-artifact@v7
+        with:
+          name: Geranium-LocSim-ipa
+          path: |
+            build/Geranium.ipa
+            build/Geranium.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传 TIPA 安装包
         uses: actions/upload-artifact@v7
         with:
           name: Geranium-LocSim-tipa

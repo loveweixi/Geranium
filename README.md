@@ -45,14 +45,14 @@
 
 需要 macOS、Xcode 和 ldid。克隆仓库后，在项目根目录运行 ./ipabuild.sh。
 
-生成的安装包位于 build/Geranium.tipa。
+构建会同时生成 `build/Geranium.ipa` 和 `build/Geranium.tipa`。两份安装包只有扩展名不同，内容和签名完全一致。
 
 ### GitHub Actions 在线构建
 
 1. 打开仓库的 Actions 页面，选择 **Build Geranium LocSim**。
 2. 点击 **Run workflow** 开始构建；推送到 `main` 分支时也会自动构建。
-3. 构建完成后，在该次运行页面的 **Artifacts** 中下载 `Geranium-LocSim-tipa`。
-4. 解压下载的压缩包，得到 `Geranium.tipa` 和对应的 SHA-256 校验文件。
+3. 构建完成后，在该次运行页面的 **Artifacts** 中选择 `Geranium-LocSim-ipa` 或 `Geranium-LocSim-tipa` 下载。
+4. 解压下载的压缩包，得到所选格式的安装包和对应的 SHA-256 校验文件。
 
 工作流使用 GitHub 提供的 macOS 15 runner、Xcode 和 ldid，不需要 Apple 开发者证书。生成的包仅供 TrollStore 安装。
 
